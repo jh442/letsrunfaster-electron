@@ -76,19 +76,22 @@ class Engine {
   #info = null;
   #stopping = false;
   #readyWaiters = null;
+  #startTimeout = null;
 
   /**
    * @param {{
    *   binary: string,
    *   dataDir: string,
    *   logDir: string,
-   *   onUnexpectedExit?: (detail: { code: number|null, signal: string|null }) => void,
+   *   startTimeoutMs?: number,
+   *   onUnexpectedExit?: (detail: { code: number|null, signal: string|null, tail?: string }) => void,
    * }} options
    */
-  constructor({ binary, dataDir, logDir, onUnexpectedExit }) {
+  constructor({ binary, dataDir, logDir, startTimeoutMs = START_TIMEOUT_MS, onUnexpectedExit }) {
     this.binary = binary;
     this.dataDir = dataDir;
     this.logDir = logDir;
+    this.startTimeoutMs = startTimeoutMs;
     this.onUnexpectedExit = onUnexpectedExit || (() => {});
   }
 
@@ -138,8 +141,10 @@ class Engine {
     });
 
     const onLine = (line) => {
+      if (this.#info) return;
       const info = parseReadyLine(line);
       if (!info) return;
+      this.#clearStartTimeout();
       this.#info = info;
       this.#readyWaiters?.resolve(info);
       this.#readyWaiters = null;
@@ -163,23 +168,29 @@ class Engine {
       });
     }
 
-    const timeout = setTimeout(() => {
+    this.#startTimeout = setTimeout(() => {
+      this.#startTimeout = null;
+      if (this.#info || this.#stopping) return;
       this.#readyWaiters?.reject(
-        new Error(`Engine did not report readiness within ${START_TIMEOUT_MS / 1000}s`),
+        new Error(`Engine did not report readiness within ${this.startTimeoutMs / 1000}s`),
       );
       this.#readyWaiters = null;
       this.#terminate('SIGKILL');
-    }, START_TIMEOUT_MS);
-    timeout.unref?.();
+    }, this.startTimeoutMs);
+    this.#startTimeout.unref?.();
 
     child.on('error', (err) => {
+      this.#clearStartTimeout();
+      this.#child = null;
+      this.#info = null;
       stderrTail.push(String(err.message || err));
       this.#readyWaiters?.reject(new Error(`Could not start the engine: ${err.message}`));
       this.#readyWaiters = null;
+      log.end();
     });
 
     child.on('exit', (code, signal) => {
-      clearTimeout(timeout);
+      this.#clearStartTimeout();
       const wasReady = Boolean(this.#info);
       const stopping = this.#stopping;
       this.#child = null;
@@ -205,6 +216,7 @@ class Engine {
 
   /** Stop the engine and resolve once the process is gone. */
   async stop() {
+    this.#clearStartTimeout();
     const child = this.#child;
     if (!child) return;
     this.#stopping = true;
@@ -227,6 +239,12 @@ class Engine {
     await forced;
     this.#child = null;
     this.#info = null;
+  }
+
+  #clearStartTimeout() {
+    if (!this.#startTimeout) return;
+    clearTimeout(this.#startTimeout);
+    this.#startTimeout = null;
   }
 
   #ensureExecutable() {
